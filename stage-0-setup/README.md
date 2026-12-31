@@ -57,7 +57,5 @@ kubectl get pods -n kube-system                    # cilium, cilium-operator, hu
 kubectl exec -n kube-system ds/tetragon -c tetragon -- tetra probe
 ```
 
-Saved evidence in this folder: `cilium-status.txt`, `nodes.txt`, `tetra-probe.txt`, `versions.txt` (`helm list -n kube-system`).
-
 ## Result
 A node with eBPF-based networking (Cilium) and eBPF-based observability/enforcement (Tetragon) installed, no policies active yet. Everything from here is additive: each later stage turns something on and shows what it stops.
