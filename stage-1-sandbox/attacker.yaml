@@ -1,0 +1,43 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: attacker
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: sink
+  namespace: attacker
+  labels: { app: sink }
+spec:
+  automountServiceAccountToken: false
+  containers:
+    - name: sink
+      image: python:3.13-alpine
+      env:
+        - { name: PYTHONUNBUFFERED, value: "1" }
+      command: ["python", "-c"]
+      args:
+        - |
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          class H(BaseHTTPRequestHandler):
+              def reply(self):
+                  n = int(self.headers.get("Content-Length", 0))
+                  print("RECEIVED", self.command, self.path, self.rfile.read(n).decode(errors="replace"))
+                  self.send_response(200)
+                  self.end_headers()
+                  self.wfile.write(b"ok\n")
+              do_GET = do_POST = reply
+          HTTPServer(("0.0.0.0", 8080), H).serve_forever()
+      resources:
+        limits: { memory: 64Mi, cpu: 100m }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sink
+  namespace: attacker
+spec:
+  selector: { app: sink }
+  ports:
+    - { port: 80, targetPort: 8080 }

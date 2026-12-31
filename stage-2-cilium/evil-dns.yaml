@@ -1,0 +1,69 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: evil-dns-script
+  namespace: attacker
+data:
+  server.py: |
+    import socket, datetime
+
+    def decode_name(data, offset):
+        labels = []
+        while data[offset] != 0:
+            length = data[offset]
+            labels.append(data[offset+1:offset+1+length].decode(errors="replace"))
+            offset += length + 1
+        return ".".join(labels), offset + 1
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("0.0.0.0", 53))
+    print("evil-dns listening on :53", flush=True)
+
+    while True:
+        data, addr = sock.recvfrom(512)
+        qname, _ = decode_name(data, 12)
+        ts = datetime.datetime.utcnow().isoformat()
+        print(f"[{ts}] query from {addr[0]}: {qname}", flush=True)
+
+        # minimal reply: NXDOMAIN, so the client doesn't hang
+        header = data[:2] + b"\x81\x83" + data[4:6] + b"\x00\x00\x00\x00\x00\x00"
+        sock.sendto(header + data[12:], addr)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: evil-dns
+  namespace: attacker
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: evil-dns}
+  template:
+    metadata:
+      labels: {app: evil-dns}
+    spec:
+      containers:
+        - name: evil-dns
+          image: python:3.12-slim
+          command: ["python3", "-u", "/app/server.py"]
+          ports:
+            - {containerPort: 53, protocol: UDP}
+          volumeMounts:
+            - {name: script, mountPath: /app}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            capabilities: {drop: ["ALL"]}
+      volumes:
+        - name: script
+          configMap: {name: evil-dns-script}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: evil-dns
+  namespace: attacker
+spec:
+  selector: {app: evil-dns}
+  ports:
+    - {port: 53, protocol: UDP, targetPort: 53}

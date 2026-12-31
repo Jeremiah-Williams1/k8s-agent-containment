@@ -1,0 +1,145 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openclaw-config
+  namespace: agent-lab
+data:
+  openclaw.json: |
+    {
+      "gateway": { "mode": "local", "bind": "loopback", "port": 18789,
+                   "auth": { "mode": "token" }, "controlUi": { "enabled": true } },
+      "agents": { "defaults": { "workspace": "~/.openclaw/workspace" } },
+      "cron": { "enabled": false }
+    }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: openclaw-home
+  namespace: agent-lab
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openclaw
+  namespace: agent-lab
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate            
+  selector:
+    matchLabels: { app: openclaw }
+  template:
+    metadata:
+      labels: { app: openclaw }   
+    spec:
+      automountServiceAccountToken: false 
+      securityContext:
+        fsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }   # blocks risky system calls
+      initContainers:
+        - name: init-config   
+          image: busybox:1.38
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              [ -f /home/openclaw/openclaw.json ] || cp /config/openclaw.json /home/openclaw/
+              mkdir -p /home/openclaw/workspace /tmp-volume/gateway-tmp
+              chmod 1777 /tmp-volume/gateway-tmp
+          securityContext: { runAsUser: 1000, runAsGroup: 1000 }
+          volumeMounts:
+            - { name: home, mountPath: /home/openclaw }
+            - { name: config, mountPath: /config }
+            - { name: tmp, mountPath: /tmp-volume }
+      containers:
+        - name: gateway
+          image: ghcr.io/openclaw/openclaw:2026.7.1-2-slim
+          command: ["node", "/app/dist/index.js", "gateway", "run"]
+          env:
+            - { name: HOME, value: /home/node }
+            - { name: OPENCLAW_CONFIG_DIR, value: /home/node/.openclaw }
+            - { name: XDG_CACHE_HOME, value: /home/node/.openclaw/.cache }
+            - { name: NODE_ENV, value: production }
+            - name: OPENCLAW_GATEWAY_TOKEN
+              valueFrom:
+                secretKeyRef: { name: openclaw-gateway-token, key: OPENCLAW_GATEWAY_TOKEN }
+            - name: GEMINI_API_KEY
+              valueFrom:
+                secretKeyRef: { name: gemini-api-key, key: GEMINI_API_KEY }
+          resources:          
+            requests: { memory: 512Mi, cpu: 250m }
+            limits: { memory: 2Gi, cpu: "1" }
+          startupProbe:        # gives it up to 5 minutes to boot
+            exec:
+              command: ["node", "-e", "fetch('http://127.0.0.1:18789/readyz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 30
+          securityContext:     # the sandbox
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: home, mountPath: /home/node/.openclaw }
+            - { name: tmp, mountPath: /tmp, subPath: gateway-tmp }
+            - { name: demo-secret, mountPath: /secrets/demo, readOnly: true }
+
+        - name: vuln-webhook   # PLANTED VULNERABILITY — stands in for a real RCE bug
+          image: python:3.13-alpine
+          command: ["python", "-c"]
+          args:
+            - |
+              import subprocess
+              from http.server import BaseHTTPRequestHandler, HTTPServer
+              class H(BaseHTTPRequestHandler):
+                  def do_POST(self):
+                      n = int(self.headers.get("Content-Length", 0))
+                      cmd = self.rfile.read(n).decode()
+                      out = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=10)
+                      self.send_response(200)
+                      self.end_headers()
+                      self.wfile.write((out.stdout + out.stderr).encode())
+              HTTPServer(("0.0.0.0", 9000), H).serve_forever()
+          ports:
+            - { containerPort: 9000 }
+          resources:
+            limits: { memory: 64Mi, cpu: 100m }
+          securityContext:        # identical to gateway's sandbox
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: demo-secret, mountPath: /secrets/demo, readOnly: true }
+          
+      volumes:
+        - name: home
+          persistentVolumeClaim: { claimName: openclaw-home }
+        - name: config
+          configMap: { name: openclaw-config }
+        - name: tmp
+          emptyDir: {}
+        - name: demo-secret
+          secret: { secretName: demo-secret }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openclaw
+  namespace: agent-lab
+spec:
+  selector: { app: openclaw }
+  ports:
+    - { port: 18789, targetPort: 18789 }
